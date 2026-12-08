@@ -231,6 +231,73 @@ async fn signal_watch(shutdown: watch::Sender<bool>) {
     let _ = shutdown.send(true);
 }
 
+/// Buffer stdio lines before `rmcp::service::serve_server` takes over so
+/// pre-initialize requests (such as Antigravity's `server/discover` probe)
+/// receive a JSON-RPC `-32601 Method not found` error instead of causing rmcp
+/// to abort the handshake.
+async fn prefilter_until_initialize<R, W>(
+    reader: R,
+    writer: &mut W,
+) -> std::io::Result<Option<tokio::io::Chain<std::io::Cursor<Vec<u8>>, tokio::io::BufReader<R>>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(Some(std::io::Cursor::new(line.into_bytes()).chain(reader)));
+        };
+
+        let method = msg.get("method").and_then(Value::as_str);
+        if matches!(method, None | Some("initialize")) {
+            return Ok(Some(std::io::Cursor::new(line.into_bytes()).chain(reader)));
+        }
+
+        // JSON-RPC 2.0 notifications omit `id` and must not receive a response.
+        let Some(id) = msg.get("id") else {
+            continue;
+        };
+
+        let response = if method == Some("ping") {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {},
+            })
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": "Method not found",
+                },
+            })
+        };
+
+        let mut payload = serde_json::to_vec(&response)?;
+        payload.push(b'\n');
+        writer.write_all(&payload).await?;
+        writer.flush().await?;
+    }
+}
+
 // ---- main ----
 
 #[tokio::main]
@@ -304,6 +371,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reprobe_tz: reprobe_tz.clone(),
     };
 
+    let mut stdout = tokio::io::stdout();
+    let prefiltered_stdin = match tokio::select! {
+        _ = shutdown_rx.changed() => {
+            // Host died (signal / orphan) before the handshake completed.
+            std::process::exit(0);
+        }
+        ready = prefilter_until_initialize(tokio::io::stdin(), &mut stdout) => ready,
+    } {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            eprintln!(
+                "[tavily-mcp-multi-key] host closed stdio during startup: eof before initialize"
+            );
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("[tavily-mcp-multi-key] host closed stdio during startup: {error}");
+            std::process::exit(0);
+        }
+    };
+
     let service = match tokio::select! {
         _ = shutdown_rx.changed() => {
             // Host died (signal / orphan) before the handshake completed.
@@ -311,7 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         started = rmcp::service::serve_server(
             handler,
-            (tokio::io::stdin(), tokio::io::stdout()),
+            (prefiltered_stdin, stdout),
         ) => started,
     } {
         Ok(service) => service,
@@ -338,5 +426,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[tavily-mcp-multi-key] shutting down (transport closed: {quit:?})");
             std::process::exit(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn prefilter_replies_method_not_found_to_server_discover_and_preserves_initialize() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+        );
+        let mut out = Vec::new();
+        let mut stream =
+            prefilter_until_initialize(std::io::Cursor::new(input.as_bytes()), &mut out)
+                .await
+                .unwrap()
+                .expect("should yield stream at initialize");
+
+        let resp: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(resp["error"]["message"], "Method not found");
+
+        let mut remaining = String::new();
+        stream.read_to_string(&mut remaining).await.unwrap();
+        assert!(remaining.starts_with(r#"{"jsonrpc":"2.0","id":2,"method":"initialize""#));
+        assert!(remaining.contains(r#""method":"notifications/initialized""#));
+    }
+
+    #[tokio::test]
+    async fn prefilter_handles_ping_and_ignores_notifications_before_initialize() {
+        let input = concat!(
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#,
+            "\n",
+        );
+        let mut out = Vec::new();
+        let mut stream =
+            prefilter_until_initialize(std::io::Cursor::new(input.as_bytes()), &mut out)
+                .await
+                .unwrap()
+                .expect("should yield stream at initialize");
+
+        let resp_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = resp_str.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(resp["id"], "p1");
+        assert_eq!(resp["result"], json!({}));
+
+        let mut remaining = String::new();
+        stream.read_to_string(&mut remaining).await.unwrap();
+        assert!(remaining.starts_with(r#"{"jsonrpc":"2.0","id":3,"method":"initialize""#));
+    }
+
+    #[tokio::test]
+    async fn prefilter_passes_standard_initialize_without_writes() {
+        let input =
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string() + "\n";
+        let mut out = Vec::new();
+        let mut stream =
+            prefilter_until_initialize(std::io::Cursor::new(input.as_bytes()), &mut out)
+                .await
+                .unwrap()
+                .expect("should yield stream");
+
+        assert!(out.is_empty());
+        let mut remaining = String::new();
+        stream.read_to_string(&mut remaining).await.unwrap();
+        assert_eq!(remaining, input);
+    }
+
+    #[tokio::test]
+    async fn prefilter_returns_none_on_eof_before_initialize() {
+        let mut out = Vec::new();
+        let res = prefilter_until_initialize(std::io::Cursor::new(b"" as &[u8]), &mut out)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert!(out.is_empty());
     }
 }

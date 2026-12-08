@@ -67,7 +67,7 @@ env = { TAVILY_API_KEYS = "key1,key2,key3" }
 }
 ```
 
-binox 每次启动自动探测最新 Release（探测失败回退本地缓存），运行期单进程、无 Node 常驻。想钉死版本：`args` 换成 `["spraylee/tavily-mcp-multi-key@v0.4.1"]`。
+binox 每次启动自动探测最新 Release（探测失败回退本地缓存），运行期单进程、无 Node 常驻。想钉死版本：`args` 换成 `["spraylee/tavily-mcp-multi-key@v0.4.2"]`。
 
 ### 方式二：GitHub Release 自举（不装 binox）
 
@@ -103,7 +103,7 @@ TAVILY_API_KEYS="key1,key2" sh -c 'eval "$(curl -fsSL https://github.com/sprayle
 想固定某个版本（CI、复现、镜像场景），给 bootstrap 设环境变量即可：
 
 ```text
-TAVILY_MCP_VERSION=v0.4.1          # 留空 = 自动跟随最新；设置 vX.Y.Z = 固定版本
+TAVILY_MCP_VERSION=v0.4.2          # 留空 = 自动跟随最新；设置 vX.Y.Z = 固定版本
 TAVILY_MCP_REPOSITORY=spraylee/tavily-mcp-multi-key
 TAVILY_MCP_LATEST_PROBE_URL=...   # 覆盖"探测最新版本"的地址（默认 GitHub releases/latest）
 ```

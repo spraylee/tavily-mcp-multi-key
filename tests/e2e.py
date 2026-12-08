@@ -167,6 +167,35 @@ def test_1_handshake_and_tools(client):
     print("  [1] handshake + 6 tools advertised  ✓")
 
 
+def test_1b_pre_initialize_discover():
+    # Hosts such as Antigravity (AGY) send `server/discover` before `initialize`.
+    # The server must return JSON-RPC -32601 without aborting the stdio handshake.
+    client = McpClient(env=ENV)
+    try:
+        discover = client.request("server/discover", {
+            "_meta": {
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "antigravity-client",
+                    "version": "v1.0.0",
+                }
+            }
+        })
+        err = discover.get("error", {})
+        assert err.get("code") == -32601, discover
+        resp = client.request("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "antigravity-client", "version": "v1.0.0"},
+        })
+        assert resp["result"]["serverInfo"]["name"] == "tavily-mcp-multi-key", resp
+        client.notify("notifications/initialized")
+        tools = client.request("tools/list")["result"]["tools"]
+        assert len(tools) == 6, tools
+        print("  [1b] pre-initialize server/discover → -32601 + initialize ok  ✓")
+    finally:
+        client.proc.kill()
+
+
 def test_2_probe_ordering(client):
     # After startup probe, KEY2 (950 left) must rank before KEY1 (30 left).
     resp = client.request("tools/call", {"name": "tavily_key_status", "arguments": {}})
@@ -283,6 +312,7 @@ if __name__ == "__main__":
         test_4_search_parity(client)
     finally:
         client.proc.kill()
+    test_1b_pre_initialize_discover()
     test_5_stdin_eof_exit()
     test_6_orphan_exit()
     print("\nALL E2E PASSED ★")
